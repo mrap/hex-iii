@@ -4,6 +4,8 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -25,6 +27,35 @@ pub struct ExecConfig {
     /// claim another stanza's name. Recorded in each pid record.
     #[serde(default)]
     pub stanza: Option<String>,
+    /// stanzaenv1117: extra environment for every command spawned from
+    /// `exec` (pre-steps and the long-lived command; not health probes).
+    /// Meant for a host that builds the engine config in memory and hands a
+    /// stanza a secret no other child may see. Never serialized, and Debug
+    /// prints the names only, so no engine log, state write or pid record
+    /// holds a value. The engine cannot tell a host-set `env` from one in a
+    /// config file; a host that loads a file refuses or drops `env` there.
+    #[serde(default, skip_serializing)]
+    pub env: StanzaEnv,
+}
+
+/// Name to value map applied to a stanza's `exec` children. Has no
+/// `Serialize`, and its Debug shows the variable names only.
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct StanzaEnv(pub BTreeMap<String, String>);
+
+impl std::fmt::Debug for StanzaEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StanzaEnv")
+            .field("names", &self.0.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl StanzaEnv {
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.0.iter()
+    }
 }
 
 /// Respawn the long-lived command when it exits, with exponential backoff.
@@ -141,5 +172,30 @@ mod tests {
         let restart = partial.restart.unwrap();
         assert_eq!(restart.backoff_secs, 5);
         assert_eq!(restart.max_backoff_secs, 60);
+    }
+
+    const ENV_VALUE: &str = "made-up-stanza-env-value-7c1e"; // FIXTURE-NOT-A-SECRET
+
+    /// stanzaenv1117: `env` parses from the host's in-memory config, and its
+    /// values never reach Debug (engine logs) or Serialize (any state write).
+    #[test]
+    fn stanzaenv1117_env_parses_and_never_debugs_or_serializes() {
+        let config: ExecConfig = serde_json::from_value(json!({
+            "exec": ["x"],
+            "env": { "HEX_STANZA_TEST": ENV_VALUE }
+        }))
+        .unwrap();
+        assert_eq!(
+            config.env.0.get("HEX_STANZA_TEST").map(String::as_str),
+            Some(ENV_VALUE)
+        );
+        let debug = format!("{config:?} {config:#?}");
+        assert!(!debug.contains(ENV_VALUE), "Debug shows the value: {debug}");
+        assert!(debug.contains("HEX_STANZA_TEST"), "{debug}");
+        let ser = serde_json::to_string(&config).unwrap();
+        assert!(!ser.contains(ENV_VALUE), "Serialize holds the value: {ser}");
+        assert!(!ser.contains("env"), "{ser}");
+        let bare: ExecConfig = serde_json::from_value(json!({ "exec": ["x"] })).unwrap();
+        assert!(bare.env.0.is_empty());
     }
 }

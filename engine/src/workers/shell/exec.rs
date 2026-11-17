@@ -26,7 +26,7 @@ use tokio::{
 };
 
 use crate::workers::shell::{
-    config::{ExecConfig, HealthCheck, RestartPolicy},
+    config::{ExecConfig, HealthCheck, RestartPolicy, StanzaEnv},
     glob_exec::GlobExec,
 };
 
@@ -63,6 +63,8 @@ pub struct Exec {
     /// (issuerstanza1102). Set by the engine from the entry, never by the
     /// stanza's own config. None only for a hand-built `Exec` in tests.
     stanza: Option<String>,
+    /// stanzaenv1117: environment for every command spawned from `exec`.
+    env: StanzaEnv,
     /// Test seam: the next N `spawn_single` calls after the first fail with an
     /// io error, to prove the supervisor keeps retrying a failed spawn.
     #[cfg(test)]
@@ -111,6 +113,7 @@ impl Exec {
                 .filter(|v| !v.is_empty())
                 .map(std::path::PathBuf::from),
             stanza: config.stanza,
+            env: config.env,
             #[cfg(test)]
             fail_spawns: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             #[cfg(test)]
@@ -710,6 +713,8 @@ impl Exec {
         };
 
         cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        // stanzaenv1117: this stanza's own env, for this child only.
+        cmd.envs(self.env.iter());
 
         let child = cmd.spawn()?;
         if let Some(pid) = child.id() {
@@ -1380,6 +1385,7 @@ mod tests {
 
         let exec = Exec::new(ExecConfig {
             stanza: None,
+            env: Default::default(),
             watch: None,
             exec: vec![format!("echo x >> {}; exit 1", marker.display())],
             restart: Some(RestartPolicy {
@@ -1412,6 +1418,83 @@ mod tests {
         fs::remove_dir_all(dir).ok();
     }
 
+    /// stanzaenv1117: the stanza's `env` reaches every command spawned from its
+    /// `exec` list (a pre-step and the long-lived command), and neither the
+    /// Exec's Debug (the "Creating Exec module" log line) nor a pid record
+    /// holds the value. Made-up value.
+    #[tokio::test]
+    async fn stanzaenv1117_exec_children_see_the_stanza_env() {
+        let value = "made-up-exec-env-value-3d9f"; // FIXTURE-NOT-A-SECRET
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pre = tmp.path().join("pre.out");
+        let long = tmp.path().join("long.out");
+        let pids = tmp.path().join("pids");
+        fs::create_dir_all(&pids).unwrap();
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("HEX_STANZA_TEST".to_string(), value.to_string());
+        let mut exec = Exec::new(ExecConfig {
+            exec: vec![
+                format!("printf %s \"$HEX_STANZA_TEST\" > {}", pre.display()),
+                format!(
+                    "printf %s \"$HEX_STANZA_TEST\" > {}; sleep 300",
+                    long.display()
+                ),
+            ],
+            env: StanzaEnv(env),
+            stanza: Some("proto-stanza".to_string()),
+            ..Default::default()
+        });
+        exec.pid_dir = Some(pids.clone());
+        // Kill every group this test spawned, even if an assertion fails
+        // first: the long-lived command sleeps 300 s.
+        struct KillGroups(PathBuf);
+        impl Drop for KillGroups {
+            fn drop(&mut self) {
+                for rec in fs::read_dir(&self.0).into_iter().flatten().flatten() {
+                    let pid = fs::read_to_string(rec.path())
+                        .ok()
+                        .and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok())
+                        .and_then(|v| v["pid"].as_i64());
+                    if let Some(pid) = pid {
+                        let _ = nix::sys::signal::killpg(
+                            nix::unistd::Pid::from_raw(pid as i32),
+                            nix::sys::signal::Signal::SIGKILL,
+                        );
+                    }
+                }
+            }
+        }
+        let _kill = KillGroups(pids.clone());
+        let debug = format!("{exec:?}");
+        assert!(
+            !debug.contains(value),
+            "Exec Debug shows the value: {debug}"
+        );
+        assert!(
+            std::env::var_os("HEX_STANZA_TEST").is_none(),
+            "the engine's own env holds the stanza variable"
+        );
+        let runner = tokio::spawn({
+            let exec = exec.clone();
+            async move { exec.run().await }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !(long.exists() && fs::read_to_string(&long).unwrap_or_default() == value) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the long-lived command never saw the env"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(fs::read_to_string(&pre).unwrap(), value, "pre-step env");
+        for rec in fs::read_dir(&pids).unwrap() {
+            let body = fs::read_to_string(rec.unwrap().path()).unwrap();
+            assert!(!body.contains(value), "a pid record holds the value");
+        }
+        exec.shutdown().await;
+        let _ = runner.await;
+    }
+
     /// A respawn whose spawn fails must be retried with backoff, never dropped.
     /// Before the fix the supervisor kept running with no child and no probe,
     /// so a failed spawn left the service down forever.
@@ -1422,6 +1505,7 @@ mod tests {
         let marker = dir.join("spawns.log");
         let exec = Exec::new(ExecConfig {
             stanza: None,
+            env: Default::default(),
             watch: None,
             exec: vec![format!("echo x >> {}; exit 1", marker.display())],
             restart: Some(RestartPolicy {
@@ -1484,6 +1568,7 @@ mod tests {
         let marker = dir.join("spawns.log");
         let mut exec = Exec::new(ExecConfig {
             stanza: None,
+            env: Default::default(),
             watch: None,
             exec: vec![format!("echo x >> {}; sleep 30", marker.display())],
             restart: Some(RestartPolicy {
@@ -1522,6 +1607,7 @@ mod tests {
         let marker = dir.join("spawns.log");
         let mut exec = Exec::new(ExecConfig {
             stanza: None,
+            env: Default::default(),
             watch: None,
             exec: vec![
                 format!(
@@ -1663,6 +1749,7 @@ mod tests {
 
         let mut exec = Exec::new(ExecConfig {
             stanza: None,
+            env: Default::default(),
             watch: None,
             exec: vec![script],
             restart: Some(RestartPolicy {
@@ -1760,6 +1847,7 @@ mod tests {
 
         let exec = Exec::new(ExecConfig {
             stanza: None,
+            env: Default::default(),
             watch: None,
             exec: vec![format!("echo x >> {}; sleep 300", marker.display())],
             restart: None,
@@ -1815,6 +1903,7 @@ mod tests {
 
         let mut exec = Exec::new(ExecConfig {
             stanza: None,
+            env: Default::default(),
             watch: None,
             exec: vec!["sleep 300".to_string()],
             restart: None,
@@ -1863,6 +1952,7 @@ mod tests {
 
         let mut exec = Exec::new(ExecConfig {
             stanza: None,
+            env: Default::default(),
             watch: None,
             exec: vec!["sleep 300".to_string()],
             restart: None,
@@ -1900,6 +1990,7 @@ mod tests {
 
         let mut exec = Exec::new(ExecConfig {
             stanza: None,
+            env: Default::default(),
             watch: None,
             exec: vec!["exit 7".to_string()],
             restart: Some(RestartPolicy {
@@ -1978,6 +2069,7 @@ mod tests {
         );
         let exec = Exec::new(ExecConfig {
             stanza: None,
+            env: Default::default(),
             watch: None,
             exec: vec![daemon],
             restart: Some(RestartPolicy {
@@ -2022,6 +2114,7 @@ mod tests {
 
         let exec = Exec::new(ExecConfig {
             stanza: None,
+            env: Default::default(),
             watch: None,
             exec: vec![format!("echo x >> {}; sleep 300", spawns.display())],
             restart: None,
@@ -2069,6 +2162,7 @@ mod tests {
         );
         let exec = Exec::new(ExecConfig {
             stanza: None,
+            env: Default::default(),
             watch: None,
             exec: vec![daemon],
             restart: Some(RestartPolicy {
@@ -2121,6 +2215,7 @@ mod tests {
         );
         let exec = Exec::new(ExecConfig {
             stanza: None,
+            env: Default::default(),
             watch: Some(vec![pattern]),
             exec: vec![format!("echo x >> {}; sleep 300", spawns.display())],
             restart: None,
@@ -2168,6 +2263,7 @@ mod tests {
         );
         let mut exec = Exec::new(ExecConfig {
             stanza: None,
+            env: Default::default(),
             watch: None,
             exec: vec![daemon],
             restart: Some(RestartPolicy {
@@ -2232,6 +2328,7 @@ mod tests {
 
         let mut exec = Exec::new(ExecConfig {
             stanza: None,
+            env: Default::default(),
             watch: None,
             exec: vec!["sleep 300".to_string()],
             restart: None,

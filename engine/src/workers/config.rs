@@ -169,7 +169,7 @@ fn default_worker_entries() -> Vec<WorkerEntry> {
         .collect()
 }
 
-#[derive(Debug, Default, Deserialize, Clone, PartialEq)]
+#[derive(Default, Deserialize, Clone, PartialEq)]
 pub struct WorkerEntry {
     pub name: String,
     /// Optional factory selector. When set, the worker FACTORY is resolved
@@ -183,6 +183,30 @@ pub struct WorkerEntry {
     pub image: Option<String>,
     #[serde(default)]
     pub config: Option<Value>,
+}
+
+/// stanzaenv1117: Debug prints a `config.env` map with each value replaced
+/// by `<redacted>`, so a host-injected stanza secret never reaches a log.
+impl std::fmt::Debug for WorkerEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut config = self.config.clone();
+        if let Some(env) = config.as_mut().and_then(|c| c.get_mut("env")) {
+            match env.as_object_mut() {
+                Some(map) => {
+                    for v in map.values_mut() {
+                        *v = Value::String("<redacted>".to_string());
+                    }
+                }
+                None => *env = Value::String("<redacted>".to_string()),
+            }
+        }
+        f.debug_struct("WorkerEntry")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("image", &self.image)
+            .field("config", &config)
+            .finish()
+    }
 }
 
 // =============================================================================
@@ -2512,5 +2536,38 @@ workers:
             49199,
             "second set_worker_manager_port must be a no-op"
         );
+    }
+
+    /// stanzaenv1117: a host injects `config.env` in memory; the entry's and
+    /// the engine config's Debug name the variables but never print a value,
+    /// and the factory config still carries the value to the worker.
+    #[test]
+    fn stanzaenv1117_worker_entry_debug_redacts_env_values() {
+        let value = "made-up-entry-env-value-91ab"; // FIXTURE-NOT-A-SECRET
+        let entry = WorkerEntry {
+            name: "proto-stanza".into(),
+            kind: Some("iii-exec".into()),
+            image: None,
+            config: Some(serde_json::json!({
+                "exec": ["x"],
+                "env": { "HEX_STANZA_TEST": value }
+            })),
+        };
+        let config = EngineConfig {
+            modules: Vec::new(),
+            workers: vec![entry.clone()],
+        };
+        for debug in [
+            format!("{entry:?}"),
+            format!("{entry:#?}"),
+            format!("{config:?}"),
+            format!("{config:#?}"),
+        ] {
+            assert!(!debug.contains(value), "Debug shows the value: {debug}");
+            assert!(debug.contains("HEX_STANZA_TEST"), "{debug}");
+        }
+        let factory = entry.factory_config().unwrap();
+        assert_eq!(factory["env"]["HEX_STANZA_TEST"], value);
+        assert_eq!(factory["stanza"], "proto-stanza");
     }
 }
