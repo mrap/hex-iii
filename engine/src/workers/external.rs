@@ -317,6 +317,12 @@ impl Worker for ExternalWorker {
         );
         *child_handle.lock().await = Some(child);
 
+        // harnesszombie1118: reap a worker that exits on its own while the
+        // engine runs. Without this the child is waited on only in kill_child,
+        // so one that exits early (a missing subcommand, a crash) stays a
+        // zombie for the engine's whole life. The exit is logged loudly.
+        tokio::spawn(reap_when_exited(self.child.clone(), self.name.clone()));
+
         // Watch for shutdown signal
         let child_for_shutdown = self.child.clone();
         let name_for_shutdown = self.name.clone();
@@ -343,6 +349,42 @@ impl Worker for ExternalWorker {
         }
 
         Ok(())
+    }
+}
+
+/// Poll the stored child once a second. When it has exited on its own, reap
+/// it, log the exit status, and clear the slot (kill_child then finds `None`
+/// and does nothing). Ends when the slot is empty: the child was reaped here
+/// or taken by kill_child.
+async fn reap_when_exited(child: Arc<Mutex<Option<Child>>>, name: String) {
+    loop {
+        {
+            let mut slot = child.lock().await;
+            let Some(proc) = slot.as_mut() else {
+                return;
+            };
+            match proc.try_wait() {
+                Ok(Some(status)) => {
+                    tracing::error!(
+                        "External worker '{}' exited on its own ({}); reaped, not restarted",
+                        name,
+                        status
+                    );
+                    *slot = None;
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::error!(
+                        "External worker '{}': could not check whether it exited: {}",
+                        name,
+                        e
+                    );
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
