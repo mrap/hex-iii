@@ -709,6 +709,42 @@ mod tests {
         );
     }
 
+    /// harnesszombie1118 (hex 2026-11-18): `iii-worker-ops` runs
+    /// `iii-worker worker-manager-daemon`, which an older `iii-worker` does not
+    /// have, so the child exits at once. The engine waited on it only in
+    /// `kill_child` (shutdown or destroy), so it stayed a zombie for the
+    /// engine's whole life. A worker that exits on its own must be reaped and
+    /// its slot cleared while the engine runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worker_that_exits_at_once_is_reaped_while_the_engine_runs_harnesszombie1118() {
+        let info = ExternalWorkerInfo {
+            name: "exits-at-once".to_string(),
+            binary_path: PathBuf::from("/usr/bin/false"),
+            extra_args: vec![],
+        };
+        let module = ExternalWorker::new(info, None);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        module
+            .start_background_tasks(shutdown_rx, shutdown_tx.clone())
+            .await
+            .unwrap();
+        // start_background_tasks returns after the spawn; give the reaper time.
+        let mut cleared = false;
+        for _ in 0..50 {
+            if module.child.lock().await.is_none() {
+                cleared = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            cleared,
+            "a worker that exited on its own still sits in the child slot, unreaped (a zombie)"
+        );
+        drop(shutdown_tx);
+    }
+
     #[tokio::test]
     async fn kill_child_noop_when_no_child() {
         let child_handle: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
