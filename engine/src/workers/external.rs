@@ -392,6 +392,8 @@ async fn reap_when_exited(
                     // must still die at shutdown (harnesszombie1118b).
                     *reaped_pgid.lock().await = pgid;
                     *slot = None;
+                    drop(slot);
+                    forget_pgid_when_group_empties(&reaped_pgid).await;
                     return;
                 }
                 Ok(None) => {}
@@ -407,6 +409,27 @@ async fn reap_when_exited(
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// Watch a reaped worker's group once a second and clear the stored pgid as
+/// soon as the group is empty, so a pgid the OS later reuses for an unrelated
+/// process group is never signalled at shutdown. Ends when the group is gone
+/// or `kill_reaped_group` took the pgid. A reuse inside the one-second poll
+/// window is the residual risk.
+async fn forget_pgid_when_group_empties(reaped_pgid: &Arc<Mutex<Option<i32>>>) {
+    #[cfg(unix)]
+    loop {
+        let Some(pgid) = *reaped_pgid.lock().await else {
+            return;
+        };
+        if nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), None).is_err() {
+            *reaped_pgid.lock().await = None;
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    #[cfg(not(unix))]
+    let _ = reaped_pgid;
 }
 
 /// Kill the process group of a worker whose leader was reaped by
