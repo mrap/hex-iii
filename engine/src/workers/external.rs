@@ -411,6 +411,16 @@ async fn reap_when_exited(
     }
 }
 
+/// True only when the group no longer exists (ESRCH). Any other error, such as
+/// EPERM for a group that dropped privileges, means it may still be running.
+#[cfg(unix)]
+fn group_is_gone(pgid: i32) -> bool {
+    matches!(
+        nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), None),
+        Err(nix::errno::Errno::ESRCH)
+    )
+}
+
 /// Watch a reaped worker's group once a second and clear the stored pgid as
 /// soon as the group is empty, so a pgid the OS later reuses for an unrelated
 /// process group is never signalled at shutdown. Ends when the group is gone
@@ -422,7 +432,7 @@ async fn forget_pgid_when_group_empties(reaped_pgid: &Arc<Mutex<Option<i32>>>) {
         let Some(pgid) = *reaped_pgid.lock().await else {
             return;
         };
-        if nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), None).is_err() {
+        if group_is_gone(pgid) {
             *reaped_pgid.lock().await = None;
             return;
         }
@@ -443,7 +453,7 @@ async fn kill_reaped_group(reaped_pgid: &Arc<Mutex<Option<i32>>>) {
         let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGTERM);
         // Give the group up to 3s to exit, then force kill.
         for _ in 0..30 {
-            if nix::sys::signal::killpg(pgid, None).is_err() {
+            if group_is_gone(pgid.as_raw()) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
