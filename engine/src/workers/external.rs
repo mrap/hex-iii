@@ -182,6 +182,9 @@ pub struct ExternalWorker {
     extra_args: Vec<String>,
     config: Option<Value>,
     child: Arc<Mutex<Option<Child>>>,
+    /// Process group of a leader that exited on its own and was reaped. The
+    /// group can outlive its leader, so shutdown still kills it.
+    reaped_pgid: Arc<Mutex<Option<i32>>>,
     config_file: Arc<Mutex<Option<PathBuf>>>,
 }
 
@@ -196,6 +199,7 @@ impl ExternalWorker {
             extra_args: info.extra_args,
             config,
             child: Arc::new(Mutex::new(None)),
+            reaped_pgid: Arc::new(Mutex::new(None)),
             config_file: Arc::new(Mutex::new(None)),
         }
     }
@@ -321,10 +325,15 @@ impl Worker for ExternalWorker {
         // engine runs. Without this the child is waited on only in kill_child,
         // so one that exits early (a missing subcommand, a crash) stays a
         // zombie for the engine's whole life. The exit is logged loudly.
-        tokio::spawn(reap_when_exited(self.child.clone(), self.name.clone()));
+        tokio::spawn(reap_when_exited(
+            self.child.clone(),
+            self.reaped_pgid.clone(),
+            self.name.clone(),
+        ));
 
         // Watch for shutdown signal
         let child_for_shutdown = self.child.clone();
+        let pgid_for_shutdown = self.reaped_pgid.clone();
         let name_for_shutdown = self.name.clone();
         tokio::spawn(async move {
             let _ = shutdown_rx.changed().await;
@@ -333,6 +342,7 @@ impl Worker for ExternalWorker {
                 name_for_shutdown
             );
             kill_child(&child_for_shutdown).await;
+            kill_reaped_group(&pgid_for_shutdown).await;
         });
 
         Ok(())
@@ -341,6 +351,7 @@ impl Worker for ExternalWorker {
     async fn destroy(&self) -> anyhow::Result<()> {
         tracing::info!("Destroying external worker '{}'", self.name);
         kill_child(&self.child).await;
+        kill_reaped_group(&self.reaped_pgid).await;
 
         if let Some(path) = self.config_file.lock().await.take()
             && let Err(e) = std::fs::remove_file(&path)
@@ -353,16 +364,23 @@ impl Worker for ExternalWorker {
 }
 
 /// Poll the stored child once a second. When it has exited on its own, reap
-/// it, log the exit status, and clear the slot (kill_child then finds `None`
-/// and does nothing). Ends when the slot is empty: the child was reaped here
+/// it, log the exit status, record its process group for
+/// `kill_reaped_group`, and clear the slot (kill_child then finds `None`). Ends when the slot is empty: the child was reaped here
 /// or taken by kill_child.
-async fn reap_when_exited(child: Arc<Mutex<Option<Child>>>, name: String) {
+async fn reap_when_exited(
+    child: Arc<Mutex<Option<Child>>>,
+    reaped_pgid: Arc<Mutex<Option<i32>>>,
+    name: String,
+) {
     loop {
         {
             let mut slot = child.lock().await;
             let Some(proc) = slot.as_mut() else {
                 return;
             };
+            // The worker is its own session and group leader (setsid), so its
+            // pid is its pgid. Read it before the reap clears it.
+            let pgid = proc.id().map(|id| id as i32);
             match proc.try_wait() {
                 Ok(Some(status)) => {
                     tracing::error!(
@@ -370,6 +388,9 @@ async fn reap_when_exited(child: Arc<Mutex<Option<Child>>>, name: String) {
                         name,
                         status
                     );
+                    // Keep the pgid: children the leader left in its group
+                    // must still die at shutdown (harnesszombie1118b).
+                    *reaped_pgid.lock().await = pgid;
                     *slot = None;
                     return;
                 }
@@ -386,6 +407,28 @@ async fn reap_when_exited(child: Arc<Mutex<Option<Child>>>, name: String) {
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// Kill the process group of a worker whose leader was reaped by
+/// `reap_when_exited`. The group outlives its leader while any member runs, so
+/// its id is not reused meanwhile; an empty group makes killpg return ESRCH,
+/// which is ignored.
+async fn kill_reaped_group(reaped_pgid: &Arc<Mutex<Option<i32>>>) {
+    #[cfg(unix)]
+    if let Some(pgid) = reaped_pgid.lock().await.take() {
+        let pgid = nix::unistd::Pid::from_raw(pgid);
+        let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGTERM);
+        // Give the group up to 3s to exit, then force kill.
+        for _ in 0..30 {
+            if nix::sys::signal::killpg(pgid, None).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = reaped_pgid;
 }
 
 async fn kill_child(child: &Arc<Mutex<Option<Child>>>) {
