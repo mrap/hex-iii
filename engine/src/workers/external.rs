@@ -787,6 +787,78 @@ mod tests {
         drop(shutdown_tx);
     }
 
+    /// harnesszombie1118b: reaping a worker whose leader exited on its own
+    /// must not strand the rest of its process group. The leader leaves a
+    /// long-lived child in the group and exits; after the reap, engine
+    /// shutdown must still kill that child (before the reap fix, the zombie
+    /// kept the slot, so kill_child's killpg ran).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_kills_the_group_of_a_worker_whose_leader_was_reaped_harnesszombie1118b() {
+        use nix::{errno::Errno, sys::signal, unistd::Pid};
+
+        /// Kills the grandchild on drop so a failing test never leaks it.
+        struct KillOnDrop(i32);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = signal::kill(Pid::from_raw(self.0), signal::Signal::SIGKILL);
+            }
+        }
+        fn alive(pid: i32) -> bool {
+            !matches!(signal::kill(Pid::from_raw(pid), None), Err(Errno::ESRCH))
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!("sleep 300 & echo $! > {}; exit 0", pid_file.display());
+        let info = ExternalWorkerInfo {
+            name: "leader-leaves-child".to_string(),
+            binary_path: PathBuf::from("/bin/sh"),
+            extra_args: vec!["-c".to_string(), script],
+        };
+        let module = ExternalWorker::new(info, None);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        module
+            .start_background_tasks(shutdown_rx, shutdown_tx.clone())
+            .await
+            .unwrap();
+
+        // Wait for the leader to be reaped (slot cleared).
+        let mut cleared = false;
+        for _ in 0..50 {
+            if module.child.lock().await.is_none() {
+                cleared = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let grandchild: i32 = std::fs::read_to_string(&pid_file)
+            .expect("the leader should have written the grandchild pid")
+            .trim()
+            .parse()
+            .unwrap();
+        let _guard = KillOnDrop(grandchild);
+        assert!(cleared, "the leader was never reaped");
+        assert!(
+            alive(grandchild),
+            "the grandchild should outlive its leader"
+        );
+
+        shutdown_tx.send(true).unwrap();
+        let mut gone = false;
+        for _ in 0..50 {
+            if !alive(grandchild) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            gone,
+            "engine shutdown left the reaped worker's group child running"
+        );
+    }
+
     #[tokio::test]
     async fn kill_child_noop_when_no_child() {
         let child_handle: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
